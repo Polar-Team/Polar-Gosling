@@ -17,10 +17,11 @@ func RequiredEntries() []string {
 
 // CreateParams holds input for creating a new secret store.
 type CreateParams struct {
-	Provider string // "yandex" or "aws"
-	EggName  string
-	FolderID string // YC only
-	Region   string // AWS only
+	Provider string            // "yandex" or "aws"
+	EggName  string            // Egg identifier
+	FolderID string            // YC only
+	Region   string            // AWS only
+	Entries  map[string]string // key -> value for RequiredEntries (runner-token, webhook-secret, repo-url)
 }
 
 // CreateResult holds the output of a successful secret creation.

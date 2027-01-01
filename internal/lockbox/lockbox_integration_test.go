@@ -48,9 +48,25 @@ func NewMockSecretStore(provider, folderID string) *MockSecretStore {
 	}
 }
 
+func testSecretEntries() map[string]string {
+	return map[string]string{
+		"runner-token":   "glrt-mock-token",
+		"webhook-secret": "mock-webhook-secret",
+		"repo-url":       "https://gitlab.example.com/org/repo.git",
+	}
+}
+
 func (m *MockSecretStore) Create(ctx context.Context, params CreateParams) (*CreateResult, error) {
 	if m.createErr != nil {
 		return nil, m.createErr
+	}
+	if params.Provider == "yandex" {
+		if err := ValidateYCLockboxNaming(params.EggName); err != nil {
+			return nil, err
+		}
+	}
+	if err := ValidateSecretEntries(params.Entries); err != nil {
+		return nil, err
 	}
 
 	secretName := SecretNameForProvider(params.Provider, params.EggName)
@@ -77,7 +93,7 @@ func (m *MockSecretStore) Create(ctx context.Context, params CreateParams) (*Cre
 
 	entries := make(map[string]string, len(requiredEntries))
 	for _, key := range requiredEntries {
-		entries[key] = ""
+		entries[key] = params.Entries[key]
 	}
 
 	m.secrets[secretName] = &mockSecret{
@@ -196,6 +212,7 @@ func TestIntegration_YandexCreateThenVerify(t *testing.T) {
 		Provider: "yandex",
 		EggName:  "my-app",
 		FolderID: "folder-abc123",
+		Entries:  testSecretEntries(),
 	}
 	result, err := store.Create(ctx, params)
 	if err != nil {
@@ -245,6 +262,7 @@ func TestIntegration_AWSCreateThenVerify(t *testing.T) {
 		Provider: "aws",
 		EggName:  "web-service",
 		Region:   "us-east-1",
+		Entries:  testSecretEntries(),
 	}
 	result, err := store.Create(ctx, params)
 	if err != nil {
@@ -313,6 +331,7 @@ func TestIntegration_CreateVerifyAllEntriesPresent(t *testing.T) {
 				EggName:  "test-egg",
 				FolderID: prov.folderID,
 				Region:   "us-east-1",
+				Entries:  testSecretEntries(),
 			})
 			if err != nil {
 				t.Fatalf("Create failed: %v", err)
@@ -353,11 +372,11 @@ func TestIntegration_ListFiltersTaggedSecrets(t *testing.T) {
 	store := NewMockSecretStore("yandex", "folder-123")
 
 	// Create two Polar Gosling secrets
-	_, err := store.Create(ctx, CreateParams{Provider: "yandex", EggName: "app-one", FolderID: "folder-123"})
+	_, err := store.Create(ctx, CreateParams{Provider: "yandex", EggName: "app-one", FolderID: "folder-123", Entries: testSecretEntries()})
 	if err != nil {
 		t.Fatalf("Create app-one failed: %v", err)
 	}
-	_, err = store.Create(ctx, CreateParams{Provider: "yandex", EggName: "app-two", FolderID: "folder-123"})
+	_, err = store.Create(ctx, CreateParams{Provider: "yandex", EggName: "app-two", FolderID: "folder-123", Entries: testSecretEntries()})
 	if err != nil {
 		t.Fatalf("Create app-two failed: %v", err)
 	}
@@ -424,7 +443,7 @@ func TestIntegration_ListAWSWithMixedTags(t *testing.T) {
 
 	// Create three tagged secrets
 	for _, egg := range []string{"svc-alpha", "svc-beta", "svc-gamma"} {
-		_, err := store.Create(ctx, CreateParams{Provider: "aws", EggName: egg, Region: "us-east-1"})
+		_, err := store.Create(ctx, CreateParams{Provider: "aws", EggName: egg, Region: "us-east-1", Entries: testSecretEntries()})
 		if err != nil {
 			t.Fatalf("Create %s failed: %v", egg, err)
 		}
@@ -463,7 +482,7 @@ func TestIntegration_CreateDuplicateSecretYandex(t *testing.T) {
 	ctx := context.Background()
 	store := NewMockSecretStore("yandex", "folder-dup")
 
-	params := CreateParams{Provider: "yandex", EggName: "dup-app", FolderID: "folder-dup"}
+	params := CreateParams{Provider: "yandex", EggName: "dup-app", FolderID: "folder-dup", Entries: testSecretEntries()}
 
 	// First create should succeed
 	_, err := store.Create(ctx, params)
@@ -488,7 +507,7 @@ func TestIntegration_CreateDuplicateSecretAWS(t *testing.T) {
 	ctx := context.Background()
 	store := NewMockSecretStore("aws", "")
 
-	params := CreateParams{Provider: "aws", EggName: "dup-svc", Region: "us-east-1"}
+	params := CreateParams{Provider: "aws", EggName: "dup-svc", Region: "us-east-1", Entries: testSecretEntries()}
 
 	// First create should succeed
 	_, err := store.Create(ctx, params)
@@ -675,6 +694,7 @@ func TestIntegration_FullFlowMultipleEggs(t *testing.T) {
 					EggName:  egg,
 					FolderID: prov.folderID,
 					Region:   "us-east-1",
+					Entries:  testSecretEntries(),
 				})
 				if err != nil {
 					t.Fatalf("Create %s failed: %v", egg, err)
@@ -739,6 +759,7 @@ func TestIntegration_CreateURIsAreConsistentWithProvider(t *testing.T) {
 				Provider: tt.provider,
 				EggName:  tt.eggName,
 				FolderID: tt.folderID,
+				Entries:  testSecretEntries(),
 			})
 			if err != nil {
 				t.Fatalf("Create failed: %v", err)
@@ -818,6 +839,7 @@ func TestIntegration_VerifyBySecretName(t *testing.T) {
 		Provider: "aws",
 		EggName:  "name-lookup",
 		Region:   "eu-west-1",
+		Entries:  testSecretEntries(),
 	})
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)

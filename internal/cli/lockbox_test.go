@@ -2,9 +2,11 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"strings"
 	"testing"
 
+	"github.com/polar-gosling/gosling/internal/lockbox"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -33,6 +35,9 @@ func resetCreateFlags() {
 	createEggName = ""
 	createFolderID = ""
 	createRegion = ""
+	createRunnerToken = ""
+	createWebhookSecret = ""
+	createRepoURL = ""
 	lockboxCreateCmd.Flags().VisitAll(func(f *pflag.Flag) {
 		f.Changed = false
 		_ = f.Value.Set(f.DefValue)
@@ -333,7 +338,7 @@ func TestLockboxCommandErrorsNotInStdout(t *testing.T) {
 // TestLockboxCreateFlagDefinitions verifies that all expected flags are defined on the create command.
 // Requirements: 8.1
 func TestLockboxCreateFlagDefinitions(t *testing.T) {
-	expectedFlags := []string{"provider", "egg-name", "folder-id", "region"}
+	expectedFlags := []string{"provider", "egg-name", "folder-id", "region", "runner-token", "webhook-secret", "repo-url"}
 	for _, flag := range expectedFlags {
 		if lockboxCreateCmd.Flags().Lookup(flag) == nil {
 			t.Errorf("expected flag %q not defined on lockbox create command", flag)
@@ -413,5 +418,144 @@ func TestLockboxVerifyRequiredFlagsMarked(t *testing.T) {
 	}
 	if _, ok := ann[cobra.BashCompOneRequiredFlag]; !ok {
 		t.Error("flag 'provider' not marked as required")
+	}
+}
+
+func TestNewSecretStore_YandexAuthResolution(t *testing.T) {
+	ctx := context.Background()
+
+	// Valid IAM token via environment variable
+	t.Setenv("YC_IAM_TOKEN", "t1.cli-test-token")
+	t.Setenv("YC_TOKEN", "")
+	t.Setenv("YC_OAUTH_TOKEN", "")
+	t.Setenv("YC_SERVICE_ACCOUNT_KEY_FILE", "")
+	t.Setenv("YC_SERVICE_ACCOUNT_KEY", "")
+
+	store, err := newSecretStore(ctx, "yandex", "b1g-folder", "")
+	if err != nil || store == nil {
+		t.Fatalf("newSecretStore with YC_IAM_TOKEN failed: %v", err)
+	}
+
+	// Invalid service account key file propagates credential error
+	t.Setenv("YC_IAM_TOKEN", "")
+	t.Setenv("YC_SERVICE_ACCOUNT_KEY_FILE", "/nonexistent/yc-sa-key.json")
+	if _, err := newSecretStore(ctx, "yandex", "b1g-folder", ""); err == nil {
+		t.Fatal("expected error from newSecretStore for nonexistent YC_SERVICE_ACCOUNT_KEY_FILE")
+	}
+}
+
+func TestLockboxCreateYandexRejectsInvalidNamingPattern(t *testing.T) {
+	resetCreateFlags()
+	stdout, _, err := executeCommand(
+		"lockbox", "create",
+		"--provider", "yandex",
+		"--egg-name", "MyApp",
+		"--folder-id", "b1g123456",
+	)
+	if err == nil {
+		t.Fatal("expected validation error for uppercase Yandex egg-name, got nil")
+	}
+	if !strings.Contains(err.Error(), "[-_0-9a-z]+") {
+		t.Errorf("expected error to mention pattern [-_0-9a-z]+, got: %s", err.Error())
+	}
+	if strings.Contains(stdout, "invalid egg-name") || strings.Contains(stdout, "yc-lockbox://") {
+		t.Errorf("unexpected error or secret URI in stdout: %q", stdout)
+	}
+}
+
+func TestLockboxCreate_PromptsForMissingEntriesBeforeCreating(t *testing.T) {
+	resetCreateFlags()
+	mockURIs := map[string]string{
+		"runner-token":   "yc-lockbox://e6q-123/runner-token",
+		"webhook-secret": "yc-lockbox://e6q-123/webhook-secret",
+		"repo-url":       "yc-lockbox://e6q-123/repo-url",
+	}
+	mock := &mockSecretStore{
+		createResult: &lockbox.CreateResult{
+			ID:   "e6q-123",
+			URIs: mockURIs,
+		},
+	}
+	withMockStoreFactory(t, mock)
+
+	// Simulate empty first line for runner-token (triggers re-prompt), then all 3 values
+	rootCmd.SetIn(strings.NewReader("   \nglrt-prompted-token\nprompted-webhook-sec\nhttps://gitlab.example.com/org/app.git\n"))
+	defer rootCmd.SetIn(nil)
+
+	_, _, err := executeCommand(
+		"lockbox", "create",
+		"--provider", "yandex",
+		"--egg-name", "my-app",
+		"--folder-id", "b1g123456",
+	)
+	if err != nil {
+		t.Fatalf("unexpected error from lockbox create with interactive input: %v", err)
+	}
+
+	if mock.lastParams.Entries["runner-token"] != "glrt-prompted-token" {
+		t.Errorf("runner-token = %q, want %q", mock.lastParams.Entries["runner-token"], "glrt-prompted-token")
+	}
+	if mock.lastParams.Entries["webhook-secret"] != "prompted-webhook-sec" {
+		t.Errorf("webhook-secret = %q, want %q", mock.lastParams.Entries["webhook-secret"], "prompted-webhook-sec")
+	}
+	if mock.lastParams.Entries["repo-url"] != "https://gitlab.example.com/org/app.git" {
+		t.Errorf("repo-url = %q, want %q", mock.lastParams.Entries["repo-url"], "https://gitlab.example.com/org/app.git")
+	}
+}
+
+func TestLockboxCreate_NonInteractiveFlagsWithoutPrompts(t *testing.T) {
+	resetCreateFlags()
+	origIsTerminal := isTerminal
+	isTerminal = func() bool { return false }
+	defer func() { isTerminal = origIsTerminal }()
+
+	mock := &mockSecretStore{
+		createResult: &lockbox.CreateResult{
+			ID: "e6q-456",
+			URIs: map[string]string{
+				"runner-token":   "yc-lockbox://e6q-456/runner-token",
+				"webhook-secret": "yc-lockbox://e6q-456/webhook-secret",
+				"repo-url":       "yc-lockbox://e6q-456/repo-url",
+			},
+		},
+	}
+	withMockStoreFactory(t, mock)
+
+	_, _, err := executeCommand(
+		"lockbox", "create",
+		"--provider", "yandex",
+		"--egg-name", "my-app",
+		"--folder-id", "b1g123456",
+		"--runner-token", "glrt-flag-token",
+		"--webhook-secret", "flag-webhook-secret",
+		"--repo-url", "https://gitlab.example.com/org/my-app.git",
+	)
+	if err != nil {
+		t.Fatalf("unexpected error with all entry flags provided: %v", err)
+	}
+	if mock.lastParams.Entries["runner-token"] != "glrt-flag-token" ||
+		mock.lastParams.Entries["webhook-secret"] != "flag-webhook-secret" ||
+		mock.lastParams.Entries["repo-url"] != "https://gitlab.example.com/org/my-app.git" {
+		t.Errorf("unexpected entries passed to store.Create: %+v", mock.lastParams.Entries)
+	}
+}
+
+func TestLockboxCreate_NonInteractiveMissingEntryFails(t *testing.T) {
+	resetCreateFlags()
+	origIsTerminal := isTerminal
+	isTerminal = func() bool { return false }
+	defer func() { isTerminal = origIsTerminal }()
+
+	_, _, err := executeCommand(
+		"lockbox", "create",
+		"--provider", "yandex",
+		"--egg-name", "my-app",
+		"--folder-id", "b1g123456",
+	)
+	if err == nil {
+		t.Fatal("expected error when non-interactive and entry flags omitted, got nil")
+	}
+	if !strings.Contains(err.Error(), "runner-token") {
+		t.Errorf("expected error to mention 'runner-token', got: %v", err)
 	}
 }

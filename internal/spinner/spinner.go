@@ -17,14 +17,7 @@ const (
 )
 
 // Wings-style animation frames — spreads outward like wings flapping
-var frames = []string{
-	"  ·  ",
-	" ‹·› ",
-	"‹‹·››",
-	"«‹·›»",
-	"‹‹·››",
-	" ‹·› ",
-}
+var frames = []string{"🥚", "🥚", "🐣", "🐥", "🐓"}
 
 // Spinner displays a wings-style animated spinner with a message.
 type Spinner struct {

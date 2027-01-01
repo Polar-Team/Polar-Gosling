@@ -26,6 +26,22 @@ func genValidEggName() gopter.Gen {
 	}, reflect.TypeOf(""))
 }
 
+// genValidYCEggName generates random valid egg names for Yandex Cloud Lockbox:
+// non-empty strings matching [-_0-9a-z]+ up to MaxYCLockboxLabelValueLen (63).
+func genValidYCEggName() gopter.Gen {
+	const chars = "abcdefghijklmnopqrstuvwxyz0123456789_-"
+	return gen.IntRange(1, MaxYCLockboxLabelValueLen).FlatMap(func(v interface{}) gopter.Gen {
+		length := v.(int)
+		return gen.SliceOfN(length, gen.IntRange(0, len(chars)-1)).Map(func(idxs []int) string {
+			buf := make([]byte, len(idxs))
+			for i, idx := range idxs {
+				buf[i] = chars[idx]
+			}
+			return string(buf)
+		})
+	}, reflect.TypeOf(""))
+}
+
 // Feature: gosling-lockbox, Property 1: Secret naming convention is deterministic and follows provider patterns
 // Validates: Requirements 2.4, 3.4
 func TestSecretNamingConvention(t *testing.T) {
@@ -34,7 +50,7 @@ func TestSecretNamingConvention(t *testing.T) {
 	properties := gopter.NewProperties(parameters)
 
 	properties.Property(
-		"Yandex secret name follows pg-{eggName}-secrets pattern",
+		"Yandex secret name follows pg-{eggName}-secrets pattern and satisfies [-_0-9a-z]+",
 		prop.ForAll(
 			func(eggName string) bool {
 				result := SecretNameForProvider("yandex", eggName)
@@ -47,9 +63,13 @@ func TestSecretNamingConvention(t *testing.T) {
 					t.Logf("egg name %q not found verbatim in result %q", eggName, result)
 					return false
 				}
+				if !IsValidYCLockboxName(result) {
+					t.Logf("Yandex secret name %q violates YC Lockbox naming constraint", result)
+					return false
+				}
 				return true
 			},
-			genValidEggName(),
+			genValidYCEggName(),
 		),
 	)
 
@@ -313,7 +333,71 @@ func TestInvalidInputsRejected(t *testing.T) {
 				}
 				return true
 			},
-			genValidEggName(),
+			genValidYCEggName(),
+		),
+	)
+
+	// Generator for egg names containing at least one uppercase letter [A-Z] (valid for AWS, invalid for YC Lockbox)
+	genUppercaseEggName := gen.IntRange(0, 25).FlatMap(func(v interface{}) gopter.Gen {
+		upperChar := byte('A' + v.(int))
+		return genValidYCEggName().Map(func(base string) string {
+			if len(base) >= MaxYCLockboxLabelValueLen {
+				base = base[:MaxYCLockboxLabelValueLen-1]
+			}
+			return base + string(upperChar)
+		})
+	}, reflect.TypeOf(""))
+
+	properties.Property(
+		"yandex provider rejects egg-name with uppercase characters (violates [-_0-9a-z]*)",
+		prop.ForAll(
+			func(eggName string, folderID string) bool {
+				params := CreateParams{
+					Provider: "yandex",
+					EggName:  eggName,
+					FolderID: folderID,
+				}
+				if err := ValidateCreateInput(params); err == nil {
+					t.Logf("expected error for yandex uppercase egg-name %q but got nil", eggName)
+					return false
+				}
+				return true
+			},
+			genUppercaseEggName,
+			genFolderID,
+		),
+	)
+
+	// Generator for lowercase [-_0-9a-z] egg names longer than MaxYCLockboxLabelValueLen (63)
+	genTooLongYCEggName := gen.IntRange(MaxYCLockboxLabelValueLen+1, 100).FlatMap(func(v interface{}) gopter.Gen {
+		length := v.(int)
+		const chars = "abcdefghijklmnopqrstuvwxyz0123456789_-"
+		return gen.SliceOfN(length, gen.IntRange(0, len(chars)-1)).Map(func(idxs []int) string {
+			buf := make([]byte, len(idxs))
+			for i, idx := range idxs {
+				buf[i] = chars[idx]
+			}
+			return string(buf)
+		})
+	}, reflect.TypeOf(""))
+
+	properties.Property(
+		"yandex provider rejects egg-name longer than 63 characters",
+		prop.ForAll(
+			func(eggName string, folderID string) bool {
+				params := CreateParams{
+					Provider: "yandex",
+					EggName:  eggName,
+					FolderID: folderID,
+				}
+				if err := ValidateCreateInput(params); err == nil {
+					t.Logf("expected error for yandex too-long egg-name (len=%d) but got nil", len(eggName))
+					return false
+				}
+				return true
+			},
+			genTooLongYCEggName,
+			genFolderID,
 		),
 	)
 
@@ -362,7 +446,7 @@ func TestValidInputsPassValidation(t *testing.T) {
 				}
 				return true
 			},
-			genValidEggName(),
+			genValidYCEggName(),
 			genFolderID,
 		),
 	)
@@ -408,7 +492,7 @@ func TestValidInputsPassValidation(t *testing.T) {
 				}
 				return true
 			},
-			genValidEggName(),
+			genValidYCEggName(),
 			genFolderID,
 			genRegion,
 			gen.IntRange(0, 1),

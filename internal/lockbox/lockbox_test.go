@@ -1,6 +1,7 @@
 package lockbox
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -188,6 +189,112 @@ func TestGenerateAllURIs_UnsupportedProvider(t *testing.T) {
 	for key, uri := range uris {
 		if uri != "" {
 			t.Errorf("GenerateAllURIs(\"gcp\", ...)[%q] = %q, want empty string", key, uri)
+		}
+	}
+}
+
+// ============================================================
+// Yandex Cloud Lockbox naming constraint (/[-_0-9a-z]*/)
+// ============================================================
+
+func TestValidateYCLockboxNaming_ValidNames(t *testing.T) {
+	valid := []string{
+		"a",
+		"my-app",
+		"my_app",
+		"app-123_v2",
+		"0-starts-with-digit",
+		"-leading-hyphen_and_underscore-",
+		strings.Repeat("a", MaxYCLockboxLabelValueLen),
+	}
+	for _, name := range valid {
+		if err := ValidateYCLockboxNaming(name); err != nil {
+			t.Errorf("ValidateYCLockboxNaming(%q) unexpected error: %v", name, err)
+		}
+		if err := ValidateCreateInput(CreateParams{
+			Provider: "yandex",
+			EggName:  name,
+			FolderID: "b1g123",
+		}); err != nil {
+			t.Errorf("ValidateCreateInput(yandex, %q) unexpected error: %v", name, err)
+		}
+	}
+}
+
+func TestValidateYCLockboxNaming_RejectsInvalidNames(t *testing.T) {
+	invalid := []string{
+		"",
+		"MyApp",
+		"my-App",
+		"ALLCAPS",
+		"appA",
+		"has.dot",
+		"has/slash",
+		"has space",
+		strings.Repeat("a", MaxYCLockboxLabelValueLen+1),
+	}
+	for _, name := range invalid {
+		if err := ValidateYCLockboxNaming(name); err == nil {
+			t.Errorf("ValidateYCLockboxNaming(%q) expected error, got nil", name)
+		}
+		if err := ValidateCreateInput(CreateParams{
+			Provider: "yandex",
+			EggName:  name,
+			FolderID: "b1g123",
+		}); err == nil {
+			t.Errorf("ValidateCreateInput(yandex, %q) expected error, got nil", name)
+		}
+	}
+
+	// AWS still accepts uppercase egg names
+	if err := ValidateCreateInput(CreateParams{
+		Provider: "aws",
+		EggName:  "MyApp123",
+		Region:   "us-east-1",
+	}); err != nil {
+		t.Errorf("ValidateCreateInput(aws, \"MyApp123\") should succeed, got: %v", err)
+	}
+}
+
+func TestIsValidYCLockboxName(t *testing.T) {
+	if !IsValidYCLockboxName("pg-my-app_01-secrets") {
+		t.Error("expected pg-my-app_01-secrets to be valid")
+	}
+	if IsValidYCLockboxName("") {
+		t.Error("expected empty name to be invalid")
+	}
+	if IsValidYCLockboxName("pg-MyApp-secrets") {
+		t.Error("expected uppercase characters to be invalid")
+	}
+	if IsValidYCLockboxName(strings.Repeat("a", MaxYCLockboxSecretNameLen+1)) {
+		t.Error("expected name exceeding MaxYCLockboxSecretNameLen to be invalid")
+	}
+}
+
+func TestValidateSecretEntries(t *testing.T) {
+	valid := map[string]string{
+		"runner-token":   "glrt-test-token",
+		"webhook-secret": "my-webhook-secret",
+		"repo-url":       "https://gitlab.example.com/org/app.git",
+	}
+	if err := ValidateSecretEntries(valid); err != nil {
+		t.Fatalf("ValidateSecretEntries(valid) unexpected error: %v", err)
+	}
+
+	if err := ValidateSecretEntries(nil); err == nil {
+		t.Error("expected error for nil entries map")
+	}
+
+	for _, missingKey := range RequiredEntries() {
+		partial := map[string]string{
+			"runner-token":   "glrt-test-token",
+			"webhook-secret": "my-webhook-secret",
+			"repo-url":       "https://gitlab.example.com/org/app.git",
+		}
+		partial[missingKey] = "   "
+		err := ValidateSecretEntries(partial)
+		if err == nil || !strings.Contains(err.Error(), missingKey) {
+			t.Errorf("expected error mentioning %q for empty value, got: %v", missingKey, err)
 		}
 	}
 }

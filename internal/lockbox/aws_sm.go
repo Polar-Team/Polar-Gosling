@@ -39,8 +39,11 @@ func NewAWSSecretsManagerStoreFromClient(client *secretsmanager.Client) *AWSSecr
 	return &AWSSecretsManagerStore{client: client}
 }
 
-// Create provisions a new AWS Secrets Manager secret with placeholder JSON entries.
+// Create provisions a new AWS Secrets Manager secret with the required JSON entries.
 func (s *AWSSecretsManagerStore) Create(ctx context.Context, params CreateParams) (*CreateResult, error) {
+	if err := ValidateSecretEntries(params.Entries); err != nil {
+		return nil, err
+	}
 	secretName := SecretNameForProvider("aws", params.EggName)
 
 	// Check for existing secret with the same name
@@ -59,10 +62,10 @@ func (s *AWSSecretsManagerStore) Create(ctx context.Context, params CreateParams
 		return nil, fmt.Errorf("checking for existing secret: %w", err)
 	}
 
-	// Build JSON value with empty placeholder entries
+	// Build JSON value with provided secret entries
 	secretValue := make(map[string]string, len(requiredEntries))
 	for _, key := range requiredEntries {
-		secretValue[key] = ""
+		secretValue[key] = params.Entries[key]
 	}
 	jsonBytes, err := json.Marshal(secretValue)
 	if err != nil {

@@ -13,9 +13,11 @@ import (
 type mockSecretStore struct {
 	createResult *lockbox.CreateResult
 	createErr    error
+	lastParams   lockbox.CreateParams
 }
 
 func (m *mockSecretStore) Create(_ context.Context, params lockbox.CreateParams) (*lockbox.CreateResult, error) {
+	m.lastParams = params
 	if m.createErr != nil {
 		return nil, m.createErr
 	}
@@ -151,8 +153,8 @@ func TestInteractiveFlow_NoSecret_AcceptCreation(t *testing.T) {
 	}
 	withMockStoreFactory(t, mock)
 
-	// Simulate: "n\n" (no secret) + "y\n" (accept creation)
-	input := "n\ny\n"
+	// Simulate: "n\n" (no secret) + "y\n" (accept creation) + 3 prompted secret values
+	input := "n\ny\nglrt-token-123\nwebhook-sec-456\nhttps://gitlab.example.com/org/my-app.git\n"
 	reader := strings.NewReader(input)
 
 	uris, err := runInteractiveSecretFlowWithReader(reader, "my-app", "yandex", "ru-central1-a", "folder-xyz")
@@ -161,6 +163,11 @@ func TestInteractiveFlow_NoSecret_AcceptCreation(t *testing.T) {
 	}
 	if uris == nil {
 		t.Fatal("expected non-nil URIs after creation, got nil")
+	}
+	if mock.lastParams.Entries["runner-token"] != "glrt-token-123" ||
+		mock.lastParams.Entries["webhook-secret"] != "webhook-sec-456" ||
+		mock.lastParams.Entries["repo-url"] != "https://gitlab.example.com/org/my-app.git" {
+		t.Errorf("unexpected prompted entries passed to store.Create: %+v", mock.lastParams.Entries)
 	}
 
 	for _, key := range lockbox.RequiredEntries() {
@@ -188,7 +195,7 @@ func TestInteractiveFlow_NoSecret_AcceptCreation_AWS(t *testing.T) {
 	}
 	withMockStoreFactory(t, mock)
 
-	input := "n\nyes\n"
+	input := "n\nyes\nglrt-aws-token\naws-webhook-sec\nhttps://gitlab.example.com/org/my-app.git\n"
 	reader := strings.NewReader(input)
 
 	uris, err := runInteractiveSecretFlowWithReader(reader, "my-app", "aws", "us-east-1", "")
@@ -237,7 +244,7 @@ func TestInteractiveFlow_CreateFails_StoreError(t *testing.T) {
 	}
 	withMockStoreFactory(t, mock)
 
-	input := "n\ny\n"
+	input := "n\ny\nglrt-token\nwebhook-sec\nhttps://gitlab.example.com/org/my-app.git\n"
 	reader := strings.NewReader(input)
 
 	_, err := runInteractiveSecretFlowWithReader(reader, "my-app", "aws", "us-east-1", "")

@@ -128,6 +128,13 @@ func runAddEgg(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("invalid provider: must be 'yandex' or 'aws'")
 	}
 
+	// Enforce Yandex Cloud Lockbox naming constraint (/[-_0-9a-z]*/) for Yandex eggs
+	if eggProvider == "yandex" {
+		if err := lockbox.ValidateYCLockboxNaming(eggName); err != nil {
+			return err
+		}
+	}
+
 	// Set default region if not provided
 	if eggRegion == "" {
 		if eggProvider == "yandex" {
@@ -243,13 +250,6 @@ func runInteractiveSecretFlowWithReader(r io.Reader, eggName, provider, region, 
 			return nil, fmt.Errorf("--folder-id is required for Yandex Cloud secret store creation")
 		}
 
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		store, err := storeFactory(ctx, provider, folderID, region)
-		if err != nil {
-			return nil, err
-		}
-
 		params := lockbox.CreateParams{
 			Provider: provider,
 			EggName:  eggName,
@@ -259,6 +259,19 @@ func runInteractiveSecretFlowWithReader(r io.Reader, eggName, provider, region, 
 
 		if err := lockbox.ValidateCreateInput(params); err != nil {
 			return nil, fmt.Errorf("invalid input for secret store creation: %w", err)
+		}
+
+		entries, err := promptSecretEntries(reader, os.Stdout, true, nil)
+		if err != nil {
+			return nil, err
+		}
+		params.Entries = entries
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		store, err := storeFactory(ctx, provider, folderID, region)
+		if err != nil {
+			return nil, err
 		}
 
 		result, err := store.Create(ctx, params)

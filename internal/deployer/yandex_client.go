@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -14,7 +15,6 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
@@ -47,21 +47,25 @@ type serviceAccountInfo struct {
 // YandexCloudClient wraps the Yandex Cloud Go SDK for deploying backend infrastructure.
 // Individual runner deployment is handled by MotherGoose using OpenTofu.
 type YandexCloudClient struct {
-	sdk        *ycsdk.SDK
-	folderID   string
-	cloudID    string
-	httpClient *http.Client
-	stepRunner func(msg string, fn func() error) error
+	sdk         *ycsdk.SDK
+	folderID    string
+	cloudID     string
+	httpClient  *http.Client
+	ymqEndpoint string // overrides default YMQ endpoint (used in tests)
+	stepRunner  func(msg string, fn func() error) error
+	sleepFn     func(ctx context.Context, d time.Duration) error
 
 	// Populated during deployment for cross-step references (reset on each run).
-	serviceAccounts  []serviceAccountInfo // resolved SA entries (ID + bound roles)
-	databaseEndpoint string
-	taskQueueURL     string
-	registryID       string
-	mgContainerID    string
-	mgContainerURL   string
-	apiGatewayURL    string
-	tempAccessKeyID  string // temporary AWS-compatible key resource ID for cleanup
+	serviceAccounts     []serviceAccountInfo // resolved SA entries (ID + bound roles)
+	databaseEndpoint    string
+	taskQueueURL        string
+	registryID          string
+	mgContainerID       string
+	mgContainerURL      string
+	apiGatewayURL       string
+	tempAccessKeyID     string // temporary AWS-compatible key resource ID for cleanup
+	tempAccessKeyKeyID  string // temporary AWS-compatible access_key_id
+	tempAccessKeySecret string // temporary AWS-compatible secret_access_key
 }
 
 // NewYandexCloudClient creates a new Yandex Cloud client.
@@ -141,6 +145,8 @@ func (c *YandexCloudClient) resetRunState() {
 	c.mgContainerURL = ""
 	c.apiGatewayURL = ""
 	c.tempAccessKeyID = ""
+	c.tempAccessKeyKeyID = ""
+	c.tempAccessKeySecret = ""
 }
 
 // DeployBackendInfrastructure deploys all bootstrap infrastructure using the parsed MG/UF configs.
@@ -338,11 +344,17 @@ func (c *YandexCloudClient) bucketStatus(ctx context.Context, bucketName string)
 }
 
 func (c *YandexCloudClient) ymqStatus(ctx context.Context, queueName string) (string, error) {
+	standalone := len(c.serviceAccounts) == 0 && c.tempAccessKeyID == ""
+	if standalone {
+		defer c.cleanupTempAccessKey(ctx)
+	}
 	sqsc, err := c.newSQSClient(ctx)
 	if err != nil {
 		return "", err
 	}
-	out, err := sqsc.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(queueName)})
+	out, err := doYMQWithRetry(ctx, c, func() (*sqs.GetQueueUrlOutput, error) {
+		return sqsc.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(queueName)})
+	})
 	if err != nil || out.QueueUrl == nil {
 		return "", fmt.Errorf("YMQ queue %q not found: %w", queueName, err)
 	}
@@ -584,6 +596,66 @@ func (c *YandexCloudClient) ensureRoleBindings(ctx context.Context, saID string,
 	return op.Wait(ctx)
 }
 
+// ensureServiceAccountRole checks whether saID already holds requiredRole (or any
+// superseding role such as "editor" or "admin") on c.folderID, and binds requiredRole
+// if missing.
+func (c *YandexCloudClient) ensureServiceAccountRole(ctx context.Context, saID, requiredRole string, supersedingRoles ...string) error {
+	if saID == "" || requiredRole == "" || c.sdk == nil {
+		return nil
+	}
+
+	existingRoles := make(map[string]bool)
+	pageToken := ""
+	for {
+		resp, err := c.sdk.ResourceManager().Folder().ListAccessBindings(ctx, &access.ListAccessBindingsRequest{
+			ResourceId: c.folderID,
+			PageSize:   1000,
+			PageToken:  pageToken,
+		})
+		if err != nil {
+			return fmt.Errorf("list access bindings: %w", err)
+		}
+		for _, b := range resp.AccessBindings {
+			if b.Subject != nil && b.Subject.Id == saID && b.Subject.Type == "serviceAccount" {
+				existingRoles[b.RoleId] = true
+			}
+		}
+		if resp.NextPageToken == "" {
+			break
+		}
+		pageToken = resp.NextPageToken
+	}
+
+	if existingRoles[requiredRole] {
+		return nil
+	}
+	for _, sup := range supersedingRoles {
+		if existingRoles[sup] {
+			return nil
+		}
+	}
+
+	op, err := c.sdk.WrapOperation(c.sdk.ResourceManager().Folder().UpdateAccessBindings(ctx, &access.UpdateAccessBindingsRequest{
+		ResourceId: c.folderID,
+		AccessBindingDeltas: []*access.AccessBindingDelta{
+			{
+				Action: access.AccessBindingAction_ADD,
+				AccessBinding: &access.AccessBinding{
+					RoleId: requiredRole,
+					Subject: &access.Subject{
+						Id:   saID,
+						Type: "serviceAccount",
+					},
+				},
+			},
+		},
+	}))
+	if err != nil {
+		return fmt.Errorf("bind role %q on folder %s: %w", requiredRole, c.folderID, err)
+	}
+	return op.Wait(ctx)
+}
+
 // ---------------------------------------------------------------------------
 // 40.2 — YDB serverless database creation
 // ---------------------------------------------------------------------------
@@ -668,30 +740,80 @@ func (c *YandexCloudClient) stepStorageBuckets(ctx context.Context, mgCfg *MGCon
 	return nil
 }
 
+const defaultYMQEndpoint = "https://message-queue.api.cloud.yandex.net"
+
+// isYandexStaticAccessKeyID reports whether ak looks like a Yandex Cloud static access
+// key ID (which starts with "YC", e.g. "YCAJ...") rather than an Amazon AWS key ("AKIA"/"ASIA").
+func isYandexStaticAccessKeyID(ak string) bool {
+	return strings.HasPrefix(ak, "YC")
+}
+
+func saHasYMQAdminRole(roles []string) bool {
+	for _, r := range roles {
+		if r == "ymq.admin" || r == "editor" || r == "admin" {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveAWSCompatCredentials resolves AWS SigV4 static credentials required by Yandex
 // Cloud's YMQ (SQS-compatible) HTTP endpoint.
-// It checks YC_ACCESS_KEY_ID / YC_SECRET_ACCESS_KEY, then AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY,
-// and otherwise provisions a short-lived static access key on a resolved service account
-// (cleaned up automatically when DeployBackendInfrastructure exits).
+// It checks YC_ACCESS_KEY_ID / YC_SECRET_ACCESS_KEY, then AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+// (only when the key ID has a Yandex Cloud "YC" prefix so Amazon AWS credentials in the shell
+// do not collide), and otherwise ensures "ymq.admin" on a resolved service account and provisions
+// a short-lived static access key (cleaned up automatically when DeployBackendInfrastructure exits).
 func (c *YandexCloudClient) resolveAWSCompatCredentials(ctx context.Context) (string, string, error) {
 	if ak, sk := strings.TrimSpace(os.Getenv("YC_ACCESS_KEY_ID")), strings.TrimSpace(os.Getenv("YC_SECRET_ACCESS_KEY")); ak != "" && sk != "" {
 		return ak, sk, nil
 	}
-	if ak, sk := strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID")), strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY")); ak != "" && sk != "" {
+	if ak, sk := strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID")), strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY")); ak != "" && sk != "" && isYandexStaticAccessKeyID(ak) {
 		return ak, sk, nil
+	}
+	if c.tempAccessKeyKeyID != "" && c.tempAccessKeySecret != "" {
+		return c.tempAccessKeyKeyID, c.tempAccessKeySecret, nil
 	}
 
 	var targetSAID string
+	// Prefer a service account already configured with ymq.admin / editor / admin.
 	for _, sa := range c.serviceAccounts {
-		if sa.ID != "" {
+		if sa.ID != "" && saHasYMQAdminRole(sa.Roles) {
 			targetSAID = sa.ID
 			break
+		}
+	}
+	if targetSAID == "" {
+		for _, sa := range c.serviceAccounts {
+			if sa.ID != "" {
+				targetSAID = sa.ID
+				break
+			}
+		}
+	}
+	// Fallback for standalone calls (e.g., GetStatus("ymq:...")) where c.serviceAccounts wasn't populated.
+	if targetSAID == "" && c.sdk != nil && c.folderID != "" {
+		if list, err := c.sdk.IAM().ServiceAccount().List(ctx, &iam.ListServiceAccountsRequest{
+			FolderId: c.folderID,
+			PageSize: 100,
+		}); err == nil {
+			for _, sa := range list.ServiceAccounts {
+				if sa.Id != "" {
+					targetSAID = sa.Id
+					break
+				}
+			}
 		}
 	}
 	if targetSAID == "" {
 		return "", "", fmt.Errorf(
 			"YMQ requires AWS-compatible static credentials: set YC_ACCESS_KEY_ID and YC_SECRET_ACCESS_KEY or define a service_account block in MG/config.fly",
 		)
+	}
+
+	// Ensure the service account used to sign YMQ requests has ymq.admin on the folder;
+	// without ymq.admin (or editor/admin), YMQ rejects CreateQueue with AccessDeniedException.
+	if err := c.ensureServiceAccountRole(ctx, targetSAID, "ymq.admin", "editor", "admin"); err != nil {
+		return "", "", fmt.Errorf("ensure ymq.admin role for SA %q: %w", targetSAID, err)
 	}
 
 	keyResp, err := c.sdk.IAM().AWSCompatibility().AccessKey().Create(ctx, &awscompatibility.CreateAccessKeyRequest{
@@ -705,6 +827,8 @@ func (c *YandexCloudClient) resolveAWSCompatCredentials(ctx context.Context) (st
 		return "", "", fmt.Errorf("temporary static access key response was incomplete")
 	}
 	c.tempAccessKeyID = keyResp.AccessKey.Id
+	c.tempAccessKeyKeyID = keyResp.AccessKey.KeyId
+	c.tempAccessKeySecret = keyResp.Secret
 	return keyResp.AccessKey.KeyId, keyResp.Secret, nil
 }
 
@@ -721,15 +845,97 @@ func (c *YandexCloudClient) cleanupTempAccessKey(ctx context.Context) {
 		_ = op.Wait(cleanupCtx)
 	}
 	c.tempAccessKeyID = ""
+	c.tempAccessKeyKeyID = ""
+	c.tempAccessKeySecret = ""
+}
+
+func (c *YandexCloudClient) sleep(ctx context.Context, d time.Duration) error {
+	if c.sleepFn != nil {
+		return c.sleepFn(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func isYMQQueueNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var qne *sqstypes.QueueDoesNotExist
+	if errors.As(err, &qne) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "QueueDoesNotExist") ||
+		strings.Contains(msg, "NonExistentQueue")
+}
+
+func isYMQAuthPropagationError(err error) bool {
+	if err == nil || isYMQQueueNotFoundError(err) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "AccessDenied") ||
+		strings.Contains(msg, "IAM authorization error") ||
+		strings.Contains(msg, "InvalidClientTokenId") ||
+		strings.Contains(msg, "SignatureDoesNotMatch")
+}
+
+// doYMQWithRetry executes an SQS/YMQ operation and retries on transient IAM
+// propagation errors (newly bound ymq.admin role or newly minted static access key).
+func doYMQWithRetry[T any](ctx context.Context, c *YandexCloudClient, fn func() (T, error)) (T, error) {
+	delays := []time.Duration{
+		1 * time.Second,
+		2 * time.Second,
+		3 * time.Second,
+		4 * time.Second,
+		5 * time.Second,
+		5 * time.Second,
+		5 * time.Second,
+	}
+	var zero T
+	res, err := fn()
+	if err == nil || !isYMQAuthPropagationError(err) {
+		return res, err
+	}
+	for _, d := range delays {
+		if sleepErr := c.sleep(ctx, d); sleepErr != nil {
+			return zero, err
+		}
+		res, err = fn()
+		if err == nil || !isYMQAuthPropagationError(err) {
+			return res, err
+		}
+	}
+	return zero, fmt.Errorf(
+		"%w (ensure the service account owning the static access key has the \"ymq.admin\" or \"editor\" role on folder %s)",
+		err, c.folderID,
+	)
 }
 
 // ---------------------------------------------------------------------------
 // 40.4 — YMQ message queue creation
 // ---------------------------------------------------------------------------
 
-func (c *YandexCloudClient) stepMessageQueues(ctx context.Context, mgCfg *MGConfig, _ *UFConfig) error {
+func (c *YandexCloudClient) stepMessageQueues(ctx context.Context, mgCfg *MGConfig, ufCfg *UFConfig) error {
 	if mgCfg.Queues.DLQ.Name == "" && mgCfg.Queues.TaskQueue.Name == "" {
 		return nil
+	}
+
+	// Ensure all runtime service accounts (MotherGoose and UglyFox) also hold ymq.admin
+	// so Celery workers can consume and publish tasks once deployed.
+	for _, sa := range c.serviceAccounts {
+		if sa.ID != "" {
+			if err := c.ensureServiceAccountRole(ctx, sa.ID, "ymq.admin", "editor", "admin"); err != nil {
+				return fmt.Errorf("ensure ymq.admin role for SA %q: %w", sa.Name, err)
+			}
+		}
 	}
 
 	sqsc, err := c.newSQSClient(ctx)
@@ -757,9 +963,25 @@ func (c *YandexCloudClient) stepMessageQueues(ctx context.Context, mgCfg *MGConf
 
 func (c *YandexCloudClient) ensureQueue(ctx context.Context, client *sqs.Client, mq QueueConfig, dlqARN string) (string, string, error) {
 	var queueURL string
-	existing, err := client.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(mq.Name)})
+	existing, err := doYMQWithRetry(ctx, c, func() (*sqs.GetQueueUrlOutput, error) {
+		return client.GetQueueUrl(ctx, &sqs.GetQueueUrlInput{QueueName: aws.String(mq.Name)})
+	})
 	if err == nil && existing.QueueUrl != nil {
 		queueURL = *existing.QueueUrl
+		if dlqARN != "" {
+			redrive := fmt.Sprintf(`{"deadLetterTargetArn":"%s","maxReceiveCount":5}`, dlqARN)
+			_, err := doYMQWithRetry(ctx, c, func() (*sqs.SetQueueAttributesOutput, error) {
+				return client.SetQueueAttributes(ctx, &sqs.SetQueueAttributesInput{
+					QueueUrl:   aws.String(queueURL),
+					Attributes: map[string]string{"RedrivePolicy": redrive},
+				})
+			})
+			if err != nil {
+				return "", "", fmt.Errorf("set redrive policy on queue %q: %w", mq.Name, err)
+			}
+		}
+	} else if err != nil && !isYMQQueueNotFoundError(err) {
+		return "", "", fmt.Errorf("check existing queue %q: %w", mq.Name, err)
 	} else {
 		attrs := map[string]string{}
 		if mq.VisibilityTimeout > 0 {
@@ -775,11 +997,13 @@ func (c *YandexCloudClient) ensureQueue(ctx context.Context, client *sqs.Client,
 			attrs["ReceiveMessageWaitTimeSeconds"] = fmt.Sprintf("%d", mq.ReceiveWaitTime)
 		}
 		if dlqARN != "" {
-			attrs["RedrivePolicy"] = fmt.Sprintf(`{"deadLetterTargetArn":"%s","maxReceiveCount":"5"}`, dlqARN)
+			attrs["RedrivePolicy"] = fmt.Sprintf(`{"deadLetterTargetArn":"%s","maxReceiveCount":5}`, dlqARN)
 		}
-		out, err := client.CreateQueue(ctx, &sqs.CreateQueueInput{
-			QueueName:  aws.String(mq.Name),
-			Attributes: attrs,
+		out, err := doYMQWithRetry(ctx, c, func() (*sqs.CreateQueueOutput, error) {
+			return client.CreateQueue(ctx, &sqs.CreateQueueInput{
+				QueueName:  aws.String(mq.Name),
+				Attributes: attrs,
+			})
 		})
 		if err != nil {
 			return "", "", fmt.Errorf("create queue %q: %w", mq.Name, err)
@@ -787,9 +1011,11 @@ func (c *YandexCloudClient) ensureQueue(ctx context.Context, client *sqs.Client,
 		queueURL = aws.ToString(out.QueueUrl)
 	}
 
-	attrOut, err := client.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{
-		QueueUrl:       aws.String(queueURL),
-		AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameQueueArn},
+	attrOut, err := doYMQWithRetry(ctx, c, func() (*sqs.GetQueueAttributesOutput, error) {
+		return client.GetQueueAttributes(ctx, &sqs.GetQueueAttributesInput{
+			QueueUrl:       aws.String(queueURL),
+			AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNameQueueArn},
+		})
 	})
 	if err != nil {
 		return queueURL, "", fmt.Errorf("get queue ARN for %q: %w", mq.Name, err)
@@ -803,16 +1029,19 @@ func (c *YandexCloudClient) newSQSClient(ctx context.Context) (*sqs.Client, erro
 	if err != nil {
 		return nil, fmt.Errorf("AWS-compatible credentials for YMQ: %w", err)
 	}
-	cfg, err := awsconfig.LoadDefaultConfig(ctx,
-		awsconfig.WithRegion("ru-central1"),
-		awsconfig.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKey, secretKey, "")),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("AWS config for YMQ: %w", err)
+	endpoint := c.ymqEndpoint
+	if endpoint == "" {
+		endpoint = defaultYMQEndpoint
 	}
-	return sqs.NewFromConfig(cfg, func(o *sqs.Options) {
-		o.BaseEndpoint = aws.String("https://message-queue.api.cloud.yandex.net")
-	}), nil
+	opts := sqs.Options{
+		Region:       "ru-central1",
+		BaseEndpoint: aws.String(endpoint),
+		Credentials:  credentials.NewStaticCredentialsProvider(accessKey, secretKey, ""),
+	}
+	if c.httpClient != nil {
+		opts.HTTPClient = c.httpClient
+	}
+	return sqs.New(opts), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1029,6 +1258,11 @@ func (c *YandexCloudClient) deployContainer(ctx context.Context, cfg ServerlessC
 	}
 	if saID := c.saIDByName(cfg.ServiceAccount); saID != "" {
 		req.ServiceAccountId = saID
+		if strings.HasPrefix(cfg.Image, "cr.yandex/") {
+			if err := c.ensureServiceAccountRole(ctx, saID, "container-registry.images.puller", "container-registry.admin", "editor", "admin"); err != nil {
+				return "", "", fmt.Errorf("ensure container-registry.images.puller role for %q: %w", cfg.ServiceAccount, err)
+			}
+		}
 	}
 	if cfg.Concurrency > 0 {
 		req.Concurrency = int64(cfg.Concurrency)
@@ -1107,6 +1341,20 @@ func (c *YandexCloudClient) stepAPIGateway(ctx context.Context, mgCfg *MGConfig,
 		if gw.Name == mgCfg.APIGateway.Name {
 			c.apiGatewayURL = "https://" + gw.Domain
 			return nil
+		}
+	}
+
+	// Ensure the API Gateway integration service account has permission to invoke Serverless Containers.
+	gwSAID := c.saIDByName(mgCfg.APIGateway.ServiceAccount)
+	if gwSAID == "" {
+		gwSAID = c.saIDByName(mgCfg.FastAPIApp.ServiceAccount)
+	}
+	if gwSAID == "" && len(c.serviceAccounts) > 0 {
+		gwSAID = c.serviceAccounts[0].ID
+	}
+	if gwSAID != "" {
+		if err := c.ensureServiceAccountRole(ctx, gwSAID, "serverless.containers.invoker", "serverless.containers.editor", "serverless.containers.admin", "editor", "admin"); err != nil {
+			return fmt.Errorf("ensure serverless.containers.invoker role for API gateway SA: %w", err)
 		}
 	}
 
@@ -1406,6 +1654,12 @@ func (c *YandexCloudClient) stepTimerTriggers(ctx context.Context, mgCfg *MGConf
 		for _, info := range c.serviceAccounts {
 			saID = info.ID
 			break
+		}
+	}
+
+	if saID != "" {
+		if err := c.ensureServiceAccountRole(ctx, saID, "serverless.containers.invoker", "serverless.containers.editor", "serverless.containers.admin", "editor", "admin"); err != nil {
+			return fmt.Errorf("ensure serverless.containers.invoker role for trigger SA: %w", err)
 		}
 	}
 

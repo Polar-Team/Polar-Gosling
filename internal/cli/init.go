@@ -427,12 +427,24 @@ mothergoose "default" {
 
   service_account "mg-sa" {
     description = "MotherGoose service account"
-    roles       = ["lockbox.payloadViewer", "ydb.editor"]
+    roles = [
+      "lockbox.payloadViewer",
+      "ydb.editor",
+      "ymq.admin",
+      "storage.editor",
+      "container-registry.images.puller",
+      "serverless.containers.invoker",
+    ]
   }
 
   service_account "uf-sa" {
     description = "UglyFox service account"
-    roles       = ["lockbox.payloadViewer", "ydb.viewer"]
+    roles = [
+      "lockbox.payloadViewer",
+      "ydb.viewer",
+      "ymq.admin",
+      "container-registry.images.puller",
+    ]
   }
 }
 `

@@ -2,11 +2,16 @@ package deployer
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type stubCloudDeployer struct {
@@ -231,5 +236,140 @@ func TestYandexCloudClient_CredentialsAndStatusValidation(t *testing.T) {
 	}
 	if _, err := yc.GetStatus(context.Background(), "container:mg"); err == nil {
 		t.Fatal("expected error when SDK is nil")
+	}
+}
+
+func TestYandexCloudClient_ResolveAWSCompatCredentials_EnvFiltering(t *testing.T) {
+	ctx := context.Background()
+	yc := &YandexCloudClient{folderID: "b1gfolder123"}
+
+	// 1. YC_ACCESS_KEY_ID takes top priority
+	t.Setenv("YC_ACCESS_KEY_ID", "YCAJ-explicit-yc")
+	t.Setenv("YC_SECRET_ACCESS_KEY", "yc-secret")
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+
+	ak, sk, err := yc.resolveAWSCompatCredentials(ctx)
+	if err != nil || ak != "YCAJ-explicit-yc" || sk != "yc-secret" {
+		t.Fatalf("expected YC_ACCESS_KEY_ID credentials, got (%q, %q, %v)", ak, sk, err)
+	}
+
+	// 2. Amazon AWS credentials (AKIA...) in shell must NOT be sent to Yandex Cloud YMQ
+	t.Setenv("YC_ACCESS_KEY_ID", "")
+	t.Setenv("YC_SECRET_ACCESS_KEY", "")
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+
+	if _, _, err := yc.resolveAWSCompatCredentials(ctx); err == nil {
+		t.Fatal("expected AKIA Amazon AWS key to be ignored when resolving Yandex YMQ credentials")
+	}
+
+	// 3. Yandex static key stored in AWS_ACCESS_KEY_ID (YCAJ...) is accepted
+	t.Setenv("AWS_ACCESS_KEY_ID", "YCAJE1234567890ABCDE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "yc-via-aws-env-secret")
+
+	ak, sk, err = yc.resolveAWSCompatCredentials(ctx)
+	if err != nil || ak != "YCAJE1234567890ABCDE" || sk != "yc-via-aws-env-secret" {
+		t.Fatalf("expected YCAJ key in AWS_ACCESS_KEY_ID to be accepted, got (%q, %q, %v)", ak, sk, err)
+	}
+}
+
+func TestYandexCloudClient_YMQAuthRetryAndQueueProvisioning(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("YC_ACCESS_KEY_ID", "YCAJE1234567890ABCDE")
+	t.Setenv("YC_SECRET_ACCESS_KEY", "yc-test-secret")
+
+	var authFailuresRemaining atomic.Int32
+	authFailuresRemaining.Store(2) // Simulate 2 transient IAM propagation failures
+
+	createdAttrs := make(map[string]map[string]string)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		target := r.Header.Get("X-Amz-Target")
+		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+
+		if authFailuresRemaining.Add(-1) >= 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"__type":"com.amazonaws.sqs#AccessDeniedException","message":"IAM authorization error."}`))
+			return
+		}
+
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		switch target {
+		case "AmazonSQS.GetQueueUrl":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"__type":"com.amazonaws.sqs#QueueDoesNotExist","message":"The specified queue does not exist."}`))
+
+		case "AmazonSQS.CreateQueue":
+			qName, _ := body["QueueName"].(string)
+			attrs := map[string]string{}
+			if rawAttrs, ok := body["Attributes"].(map[string]any); ok {
+				for k, v := range rawAttrs {
+					if sv, ok := v.(string); ok {
+						attrs[k] = sv
+					}
+				}
+			}
+			createdAttrs[qName] = attrs
+			qURL := fmt.Sprintf("https://message-queue.api.cloud.yandex.net/b1gfolder123/000/%s", qName)
+			_ = json.NewEncoder(w).Encode(map[string]any{"QueueUrl": qURL})
+
+		case "AmazonSQS.GetQueueAttributes":
+			qURL, _ := body["QueueUrl"].(string)
+			parts := strings.Split(qURL, "/")
+			qName := parts[len(parts)-1]
+			arn := fmt.Sprintf("yrn:yc:ymq:ru-central1:b1gfolder123:%s", qName)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Attributes": map[string]string{"QueueArn": arn},
+			})
+
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	var sleepCalls int
+	yc := &YandexCloudClient{
+		folderID:    "b1gfolder123",
+		ymqEndpoint: srv.URL,
+		httpClient:  srv.Client(),
+		sleepFn: func(_ context.Context, _ time.Duration) error {
+			sleepCalls++
+			return nil
+		},
+	}
+
+	mg := &MGConfig{
+		Name: "default",
+		Queues: MotherGooseQueuesConfig{
+			DLQ:       QueueConfig{Name: "mg-tasks-dlq", MessageRetention: 86400},
+			TaskQueue: QueueConfig{Name: "mg-tasks", VisibilityTimeout: 30, MessageRetention: 86400},
+		},
+	}
+
+	if err := yc.stepMessageQueues(ctx, mg, nil); err != nil {
+		t.Fatalf("stepMessageQueues failed after transient IAM propagation errors: %v", err)
+	}
+	if sleepCalls < 2 {
+		t.Errorf("expected at least 2 retry backoff sleeps, got %d", sleepCalls)
+	}
+	if yc.taskQueueURL == "" {
+		t.Error("expected taskQueueURL to be populated")
+	}
+
+	redrive := createdAttrs["mg-tasks"]["RedrivePolicy"]
+	expectedRedrive := `{"deadLetterTargetArn":"yrn:yc:ymq:ru-central1:b1gfolder123:mg-tasks-dlq","maxReceiveCount":5}`
+	if redrive != expectedRedrive {
+		t.Errorf("RedrivePolicy = %q, want %q", redrive, expectedRedrive)
+	}
+
+	// Persistent AccessDeniedException surfaces actionable role guidance
+	authFailuresRemaining.Store(100)
+	err := yc.stepMessageQueues(ctx, mg, nil)
+	if err == nil || !strings.Contains(err.Error(), "ymq.admin") {
+		t.Errorf("expected persistent AccessDenied error to mention ymq.admin role, got: %v", err)
 	}
 }
